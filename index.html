@@ -4192,4 +4192,1890 @@ three/build/three.module.js:
    * SPDX-License-Identifier: MIT
    *)
 */
+</script>
+<script>
+(() => {
+  "use strict";
+
+  // Custom-synthesized physical-acoustic Web Audio engine for "สวัสดีปีใหม่ 2027"
+  // Built from scratch: custom Impulse-Response reverbs, multi-layer physical fireworks,
+  // ultra-subtle city river ambience, granular paper/wax/match/sparkler/SLR camera physics.
+  // Original game code remains 100% untouched.
+
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) return;
+
+  let ctx = null;
+  let masterGain = null;
+  let ambGain = null;
+  let sfxGain = null;
+  let compressor = null;
+  let skyReverb = null;
+  let skyReverbSend = null;
+  let roomReverb = null;
+  let roomReverbSend = null;
+  let satCurve = null;
+
+  let whiteBuf = null;
+  let pinkBuf = null;
+  let brownBuf = null;
+  let crackleBuf = null; // sparse impulse buffer for realistic black-powder/sparkler texture
+
+  let muted = false;
+  let unlocked = false;
+
+  // Ambient state
+  let activeAmb = null;
+  let ambNodes = [];
+  let ambTimers = [];
+
+  // Continuous SFX handles
+  let matchFlameHandle = null;
+  let sparklerHandle = null;
+  let fuseHandle = null;
+  let fireworkTimer = null;
+  let sparkleChimeTimer = null;
+
+  // Scene state inferred cleanly from DOM + user gestures
+  let scene = 0;
+  let matchboxOpened = false;
+  let matchLit = false;
+  let matchDragging = false;
+  let lastPtr = null;
+  let lastScratchTime = 0;
+  let lastPaperTime = 0;
+  let lastCamTickTime = 0;
+  let camTurnAccum = 0;
+  let shutterFired = false;
+  let fuseTriggered = false;
+  let showStarted = false;
+  let waitFired = false;
+  let darkFired = false;
+  let sealBroken = false;
+  let flapDone = false;
+  let pullDone = false;
+  let unfoldDone = false;
+  let seenLoadRemoved = false;
+  let prevShadeOp = 0;
+  let prevBlackOp = 0;
+  let prevIrisHidden = true;
+  let prevNextHidden = true;
+  let prevViewOp = 0;
+  let prevSparkleCount = 0;
+  let prevHelloOp = 0;
+  let enteredCityAfterDark = false;
+  let enteredCamAfterLetter = false;
+  let scene3Sub = "iris";
+  let dragStartX = 0;
+  let dragStartY = 0;
+  let dragMoved = 0;
+
+  // Minimal frosted-glass mute button (top-right)
+  const btn = document.createElement("button");
+  btn.id = "ny-snd-btn";
+  btn.type = "button";
+  btn.setAttribute("aria-label", "เปิด/ปิดเสียง");
+  btn.style.cssText = [
+    "position:fixed",
+    "top:calc(14px + env(safe-area-inset-top))",
+    "right:calc(14px + env(safe-area-inset-right))",
+    "z-index:9999",
+    "width:42px",
+    "height:42px",
+    "border-radius:50%",
+    "border:1px solid rgba(255,215,122,.45)",
+    "background:rgba(10,14,32,.45)",
+    "backdrop-filter:blur(8px)",
+    "-webkit-backdrop-filter:blur(8px)",
+    "color:#ffd77a",
+    "display:flex",
+    "align-items:center",
+    "justify-content:center",
+    "cursor:pointer",
+    "padding:0",
+    "pointer-events:auto",
+    "box-shadow:0 2px 10px rgba(0,0,0,.35)",
+    "transition:transform .15s ease,opacity .25s ease",
+    "opacity:.82"
+  ].join(";");
+  const iconOn = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path><path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path></svg>';
+  const iconOff = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><line x1="23" y1="9" x2="17" y2="15"></line><line x1="17" y1="9" x2="23" y2="15"></line></svg>';
+  btn.innerHTML = iconOn;
+  document.body.appendChild(btn);
+
+  btn.addEventListener("pointerdown", e => e.stopPropagation());
+  btn.addEventListener("pointerup", e => e.stopPropagation());
+  btn.addEventListener("click", e => {
+    e.stopPropagation();
+    initAudio();
+    muted = !muted;
+    btn.innerHTML = muted ? iconOff : iconOn;
+    btn.style.opacity = muted ? "0.48" : "0.84";
+    if (masterGain && ctx) {
+      const now = ctx.currentTime;
+      masterGain.gain.cancelScheduledValues(now);
+      masterGain.gain.setTargetAtTime(muted ? 0 : 0.94, now, 0.04);
+    }
+  });
+
+  // ---- Custom Buffers & Impulse Responses ----
+  function makeSaturationCurve(amount = 3.2) {
+    const n = 1024;
+    const curve = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const x = (i * 2) / n - 1;
+      curve[i] = Math.tanh(x * amount) / Math.tanh(amount);
+    }
+    return curve;
+  }
+
+  function createNoiseBuffers() {
+    const sr = ctx.sampleRate;
+
+    // White (3s)
+    whiteBuf = ctx.createBuffer(1, sr * 3, sr);
+    const wd = whiteBuf.getChannelData(0);
+    for (let i = 0; i < wd.length; i++) wd[i] = Math.random() * 2 - 1;
+
+    // Pink (4s Paul Kellet)
+    pinkBuf = ctx.createBuffer(1, sr * 4, sr);
+    const pd = pinkBuf.getChannelData(0);
+    let b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0;
+    for (let i = 0; i < pd.length; i++) {
+      const w = Math.random() * 2 - 1;
+      b0 = 0.99886 * b0 + w * 0.0555179;
+      b1 = 0.99332 * b1 + w * 0.0750759;
+      b2 = 0.96900 * b2 + w * 0.1538520;
+      b3 = 0.86650 * b3 + w * 0.3104856;
+      b4 = 0.55000 * b4 + w * 0.5329522;
+      b5 = -0.7616 * b5 - w * 0.0168980;
+      pd[i] = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + w * 0.5362) * 0.062;
+      b6 = w * 0.115926;
+    }
+
+    // Brown (4s)
+    brownBuf = ctx.createBuffer(1, sr * 4, sr);
+    const bd = brownBuf.getChannelData(0);
+    let last = 0;
+    for (let i = 0; i < bd.length; i++) {
+      const w = Math.random() * 2 - 1;
+      last = (last + 0.02 * w) / 1.02;
+      bd[i] = last * 3.1;
+    }
+
+    // Sparse organic combustion crackle buffer (3s)
+    crackleBuf = ctx.createBuffer(1, sr * 3, sr);
+    const cd = crackleBuf.getChannelData(0);
+    for (let i = 0; i < cd.length; i++) {
+      const r = Math.random();
+      if (r > 0.9978) {
+        const amp = (Math.random() > 0.5 ? 1 : -1) * (0.45 + Math.random() * 0.55);
+        cd[i] = amp;
+        if (i + 1 < cd.length) cd[i + 1] = amp * 0.45;
+      } else if (r > 0.992) {
+        cd[i] = (Math.random() * 2 - 1) * 0.18;
+      } else {
+        cd[i] = 0;
+      }
+    }
+  }
+
+  // Open riverside sky reverb IR (distant building/water reflections!)
+  function createSkyImpulseResponse() {
+    const sr = ctx.sampleRate;
+    const len = Math.floor(sr * 2.8);
+    const ir = ctx.createBuffer(2, len, sr);
+    // Discrete distant building/water bounce taps (in seconds)
+    const taps = [
+      [0.09, 0.34, 0.22],
+      [0.17, 0.21, 0.36],
+      [0.29, 0.28, 0.18],
+      [0.44, 0.19, 0.26],
+      [0.63, 0.15, 0.14],
+      [0.88, 0.12, 0.11]
+    ];
+    for (let ch = 0; ch < 2; ch++) {
+      const data = ir.getChannelData(ch);
+      let lp = 0;
+      for (let i = 0; i < len; i++) {
+        const t = i / sr;
+        const env = Math.exp(-t * 1.95) * (1 - Math.exp(-t * 28));
+        // Darkened air absorption over distance
+        const n = (Math.random() * 2 - 1) * env * 0.28;
+        lp = lp * 0.82 + n * 0.18;
+        data[i] = lp;
+      }
+      taps.forEach(([dt, lg, rg]) => {
+        const idx = Math.floor(dt * sr);
+        const gain = ch === 0 ? lg : rg;
+        for (let k = 0; k < 280 && idx + k < len; k++) {
+          const e = Math.exp(-k / 75);
+          data[idx + k] += (Math.random() * 2 - 1) * gain * e * 0.25;
+        }
+      });
+    }
+    return ir;
+  }
+
+  // Warm intimate room IR (for letter/paper & SLR camera)
+  function createRoomImpulseResponse() {
+    const sr = ctx.sampleRate;
+    const len = Math.floor(sr * 0.65);
+    const ir = ctx.createBuffer(2, len, sr);
+    for (let ch = 0; ch < 2; ch++) {
+      const data = ir.getChannelData(ch);
+      let lp = 0;
+      for (let i = 0; i < len; i++) {
+        const t = i / sr;
+        const env = Math.exp(-t * 6.8) * (1 - Math.exp(-t * 120));
+        const n = (Math.random() * 2 - 1) * env * 0.22;
+        lp = lp * 0.62 + n * 0.38;
+        data[i] = lp;
+      }
+    }
+    return ir;
+  }
+
+  function initAudio() {
+    if (!ctx) {
+      ctx = new AudioCtx();
+      satCurve = makeSaturationCurve(3.4);
+
+      compressor = ctx.createDynamicsCompressor();
+      compressor.threshold.value = -13;
+      compressor.knee.value = 14;
+      compressor.ratio.value = 5.5;
+      compressor.attack.value = 0.004;
+      compressor.release.value = 0.22;
+
+      masterGain = ctx.createGain();
+      masterGain.gain.value = muted ? 0 : 0.94;
+
+      ambGain = ctx.createGain();
+      ambGain.gain.value = 0.85;
+
+      sfxGain = ctx.createGain();
+      sfxGain.gain.value = 1.0;
+
+      // Sky reverb bus
+      skyReverb = ctx.createConvolver();
+      skyReverb.buffer = createSkyImpulseResponse();
+      skyReverbSend = ctx.createGain();
+      skyReverbSend.gain.value = 0.58;
+      const skyLp = ctx.createBiquadFilter();
+      skyLp.type = "lowpass";
+      skyLp.frequency.value = 1850;
+      skyReverbSend.connect(skyReverb);
+      skyReverb.connect(skyLp);
+      skyLp.connect(masterGain);
+
+      // Room reverb bus
+      roomReverb = ctx.createConvolver();
+      roomReverb.buffer = createRoomImpulseResponse();
+      roomReverbSend = ctx.createGain();
+      roomReverbSend.gain.value = 0.28;
+      roomReverbSend.connect(roomReverb);
+      roomReverb.connect(masterGain);
+
+      ambGain.connect(masterGain);
+      sfxGain.connect(masterGain);
+      masterGain.connect(compressor);
+      compressor.connect(ctx.destination);
+
+      createNoiseBuffers();
+    }
+    if (ctx.state === "suspended") ctx.resume().catch(() => {});
+    if (!unlocked) {
+      unlocked = true;
+      if (scene === 0 || scene === 1) setAmbience("village");
+      else if (scene === 2) setAmbience("city");
+      else if (scene === 3) setAmbience("room");
+      else if (scene === 4) setAmbience(prevSparkleCount > 0 ? "projector" : "room");
+    }
+  }
+
+  function makeNoise(buf, loop = false) {
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.loop = loop;
+    return src;
+  }
+
+  function makePanner(pan = 0) {
+    if (typeof ctx.createStereoPanner === "function") {
+      const p = ctx.createStereoPanner();
+      p.pan.value = Math.max(-1, Math.min(1, pan));
+      return p;
+    }
+    return ctx.createGain();
+  }
+
+  function connectWithReverb(node, pan, sendNode, sendAmt) {
+    const p = makePanner(pan);
+    node.connect(p);
+    p.connect(sfxGain);
+    if (sendNode && sendAmt > 0) {
+      const sg = ctx.createGain();
+      sg.gain.value = sendAmt;
+      p.connect(sg);
+      sg.connect(sendNode);
+    }
+    return p;
+  }
+
+  // ---- Ambient Beds ----
+  function clearAmbience() {
+    ambTimers.forEach(id => clearInterval(id));
+    ambTimers = [];
+    const oldNodes = ambNodes;
+    ambNodes = [];
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    oldNodes.forEach(n => {
+      try {
+        if (n.gain && n.gain.setTargetAtTime) {
+          n.gain.cancelScheduledValues(now);
+          n.gain.setTargetAtTime(0.0001, now, 0.28);
+        }
+        if (n.stop) setTimeout(() => { try { n.stop(); } catch (_) {} }, 1400);
+      } catch (_) {}
+    });
+  }
+
+  function setAmbience(type) {
+    if (!ctx || activeAmb === type) return;
+    activeAmb = type;
+    clearAmbience();
+    if (!type) return;
+
+    const now = ctx.currentTime;
+    const bedGain = ctx.createGain();
+    bedGain.gain.setValueAtTime(0.0001, now);
+    bedGain.gain.linearRampToValueAtTime(1.0, now + 1.5);
+    bedGain.connect(ambGain);
+    ambNodes.push(bedGain);
+
+    if (type === "village") {
+      // Soft evening mountain breeze
+      const wind = makeNoise(pinkBuf, true);
+      const wf = ctx.createBiquadFilter();
+      wf.type = "bandpass";
+      wf.frequency.value = 290;
+      wf.Q.value = 1.1;
+      const wlfo = ctx.createOscillator();
+      const wlfoG = ctx.createGain();
+      wlfo.frequency.value = 0.11;
+      wlfoG.gain.value = 115;
+      wlfo.connect(wlfoG);
+      wlfoG.connect(wf.frequency);
+      const wg = ctx.createGain();
+      wg.gain.value = 0.09;
+      wind.connect(wf);
+      wf.connect(wg);
+      wg.connect(bedGain);
+      wind.start(now);
+      wlfo.start(now);
+      ambNodes.push(wind, wlfo);
+
+      // Multi-harmonic organic distant crickets
+      const chirp = (baseFreq, pan, vol) => {
+        if (!ctx || activeAmb !== "village") return;
+        const t0 = ctx.currentTime;
+        const p = makePanner(pan);
+        p.connect(bedGain);
+        const pulses = 3 + Math.floor(Math.random() * 3);
+        for (let i = 0; i < pulses; i++) {
+          const t = t0 + i * 0.066;
+          const o1 = ctx.createOscillator();
+          o1.type = "sine";
+          o1.frequency.setValueAtTime(baseFreq, t);
+          o1.frequency.exponentialRampToValueAtTime(baseFreq * 1.018, t + 0.036);
+          const g = ctx.createGain();
+          g.gain.setValueAtTime(0.0001, t);
+          g.gain.linearRampToValueAtTime(vol, t + 0.01);
+          g.gain.exponentialRampToValueAtTime(0.0001, t + 0.048);
+          o1.connect(g);
+          g.connect(p);
+          o1.start(t);
+          o1.stop(t + 0.056);
+        }
+      };
+      ambTimers.push(setInterval(() => {
+        if (Math.random() < 0.68) chirp(3950 + Math.random() * 160, -0.62 + Math.random() * 0.35, 0.0085);
+      }, 1550));
+      ambTimers.push(setInterval(() => {
+        if (Math.random() < 0.52) chirp(4420 + Math.random() * 180, 0.38 + Math.random() * 0.35, 0.0068);
+      }, 2150));
+
+      // Gentle dry autumn leaves rustle
+      ambTimers.push(setInterval(() => {
+        if (!ctx || activeAmb !== "village" || Math.random() > 0.42) return;
+        const t = ctx.currentTime;
+        const s = makeNoise(pinkBuf, false);
+        const f = ctx.createBiquadFilter();
+        f.type = "bandpass";
+        f.frequency.setValueAtTime(1600 + Math.random() * 1100, t);
+        f.Q.value = 1.9;
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.0001, t);
+        g.gain.linearRampToValueAtTime(0.028, t + 0.25);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + 0.95);
+        const p = makePanner(Math.random() * 1.4 - 0.7);
+        s.connect(f);
+        f.connect(g);
+        g.connect(p);
+        p.connect(bedGain);
+        s.start(t, Math.random() * 2, 1.05);
+      }, 3100));
+
+    } else if (type === "city") {
+      // ULTRA-QUIET, calm riverside night horizon (intentionally delicate so fireworks command the sky!)
+      const rumble = makeNoise(brownBuf, true);
+      const rlp = ctx.createBiquadFilter();
+      rlp.type = "lowpass";
+      rlp.frequency.value = 115;
+      const rg = ctx.createGain();
+      rg.gain.value = 0.048; // very quiet!
+      rumble.connect(rlp);
+      rlp.connect(rg);
+      rg.connect(bedGain);
+      rumble.start(now);
+
+      // Soft whisper of high riverside night air
+      const air = makeNoise(pinkBuf, true);
+      const abp = ctx.createBiquadFilter();
+      abp.type = "bandpass";
+      abp.frequency.value = 460;
+      abp.Q.value = 0.9;
+      const ag = ctx.createGain();
+      ag.gain.value = 0.018; // whisper-soft
+      air.connect(abp);
+      abp.connect(ag);
+      ag.connect(bedGain);
+      air.start(now);
+
+      // Faint distant river water ripple
+      const water = makeNoise(pinkBuf, true);
+      const wbp = ctx.createBiquadFilter();
+      wbp.type = "bandpass";
+      wbp.frequency.value = 680;
+      wbp.Q.value = 1.4;
+      const wlfo = ctx.createOscillator();
+      const wlfoG = ctx.createGain();
+      wlfo.frequency.value = 0.19;
+      wlfoG.gain.value = 210;
+      wlfo.connect(wlfoG);
+      wlfoG.connect(wbp.frequency);
+      const wgain = ctx.createGain();
+      wgain.gain.value = 0.015; // very delicate
+      water.connect(wbp);
+      wbp.connect(wgain);
+      wgain.connect(bedGain);
+      water.start(now);
+      wlfo.start(now);
+
+      ambNodes.push(rumble, air, water, wlfo);
+
+    } else if (type === "room") {
+      // Intimate quiet indoor warmth
+      const air = makeNoise(brownBuf, true);
+      const lp = ctx.createBiquadFilter();
+      lp.type = "lowpass";
+      lp.frequency.value = 95;
+      const g = ctx.createGain();
+      g.gain.value = 0.032;
+      air.connect(lp);
+      lp.connect(g);
+      g.connect(bedGain);
+      air.start(now);
+      ambNodes.push(air);
+
+    } else if (type === "projector") {
+      // Delicate vintage 35mm film viewer room tone
+      const air = makeNoise(brownBuf, true);
+      const lp = ctx.createBiquadFilter();
+      lp.type = "lowpass";
+      lp.frequency.value = 125;
+      const g = ctx.createGain();
+      g.gain.value = 0.04;
+      air.connect(lp);
+      lp.connect(g);
+      g.connect(bedGain);
+      air.start(now);
+
+      // Soft reel bearing hum
+      const hum = ctx.createOscillator();
+      hum.type = "triangle";
+      hum.frequency.value = 78;
+      const hlp = ctx.createBiquadFilter();
+      hlp.type = "lowpass";
+      hlp.frequency.value = 155;
+      const hg = ctx.createGain();
+      hg.gain.value = 0.014;
+      hum.connect(hlp);
+      hlp.connect(hg);
+      hg.connect(bedGain);
+      hum.start(now);
+      ambNodes.push(air, hum);
+
+      // Quiet authentic film gate ticks (~14Hz soft)
+      ambTimers.push(setInterval(() => {
+        if (!ctx || activeAmb !== "projector") return;
+        const t = ctx.currentTime;
+        const s = makeNoise(whiteBuf, false);
+        const bp = ctx.createBiquadFilter();
+        bp.type = "bandpass";
+        bp.frequency.value = 1050 + Math.random() * 320;
+        bp.Q.value = 3.2;
+        const fg = ctx.createGain();
+        fg.gain.setValueAtTime(0.008, t);
+        fg.gain.exponentialRampToValueAtTime(0.0001, t + 0.014);
+        s.connect(bp);
+        bp.connect(fg);
+        fg.connect(bedGain);
+        s.start(t, Math.random() * 2, 0.02);
+      }, 92));
+
+      // Occasional dust crackle speck
+      ambTimers.push(setInterval(() => {
+        if (!ctx || activeAmb !== "projector" || Math.random() > 0.28) return;
+        const t = ctx.currentTime;
+        const s = makeNoise(crackleBuf, false);
+        const hp = ctx.createBiquadFilter();
+        hp.type = "highpass";
+        hp.frequency.value = 2400;
+        const pg = ctx.createGain();
+        pg.gain.setValueAtTime(0.032, t);
+        pg.gain.exponentialRampToValueAtTime(0.0001, t + 0.03);
+        s.connect(hp);
+        hp.connect(pg);
+        pg.connect(bedGain);
+        s.start(t, Math.random() * 2, 0.04);
+      }, 720));
+    }
+  }
+
+  // ---- Subtle Opening / Reset Tone (organic glass harmonic, non-cheesy) ----
+  function playSoftGlassTone(freqs, dur = 1.6, vol = 0.032) {
+    if (!ctx) return;
+    freqs.forEach((freq, idx) => {
+      const t = ctx.currentTime + idx * 0.13;
+      const o = ctx.createOscillator();
+      o.type = "sine";
+      o.frequency.setValueAtTime(freq, t);
+      const o2 = ctx.createOscillator();
+      o2.type = "sine";
+      o2.frequency.setValueAtTime(freq * 2.003, t); // gentle shimmer partial
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.linearRampToValueAtTime(vol, t + 0.06);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      const g2 = ctx.createGain();
+      g2.gain.value = 0.18;
+      o.connect(g);
+      o2.connect(g2);
+      g2.connect(g);
+      connectWithReverb(g, (idx - 1) * 0.2, roomReverbSend, 0.35);
+      o.start(t);
+      o2.start(t);
+      o.stop(t + dur + 0.05);
+      o2.stop(t + dur + 0.05);
+    });
+  }
+
+  // ---- Custom Matchbox & Matchstick Physics ----
+  function playMatchboxOpen() {
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    // Two-cavity cardboard drawer slide
+    [0, 0.03].forEach((dt, i) => {
+      const t = now + dt;
+      const s = makeNoise(pinkBuf, false);
+      const bp = ctx.createBiquadFilter();
+      bp.type = "bandpass";
+      bp.frequency.setValueAtTime(i === 0 ? 480 : 920, t);
+      bp.frequency.linearRampToValueAtTime(i === 0 ? 820 : 1480, t + 0.24);
+      bp.Q.value = i === 0 ? 1.4 : 2.3;
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.linearRampToValueAtTime(i === 0 ? 0.22 : 0.14, t + 0.045);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.29);
+      s.connect(bp);
+      bp.connect(g);
+      connectWithReverb(g, 0, roomReverbSend, 0.22);
+      s.start(t, Math.random() * 2, 0.34);
+    });
+
+    // Organic wooden matchstick clatter inside tray
+    [0.09, 0.16, 0.22, 0.27].forEach((dt, i) => {
+      const t = now + dt + Math.random() * 0.015;
+      const osc = ctx.createOscillator();
+      osc.type = "triangle";
+      const f0 = 1100 + Math.random() * 680;
+      osc.frequency.setValueAtTime(f0, t);
+      osc.frequency.exponentialRampToValueAtTime(f0 * 0.42, t + 0.022);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.055 * (1 - i * 0.16), t);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.028);
+      osc.connect(g);
+      connectWithReverb(g, (Math.random() - 0.5) * 0.3, roomReverbSend, 0.18);
+      osc.start(t);
+      osc.stop(t + 0.032);
+    });
+  }
+
+  function playMatchPickup() {
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    osc.type = "triangle";
+    osc.frequency.setValueAtTime(1040, now);
+    osc.frequency.exponentialRampToValueAtTime(420, now + 0.024);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.065, now);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.03);
+    osc.connect(g);
+    connectWithReverb(g, 0, roomReverbSend, 0.15);
+    osc.start(now);
+    osc.stop(now + 0.035);
+  }
+
+  function playMatchScratch(speed = 0.2) {
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    // Gritty micro-grain sandpaper scrape
+    const grains = 2 + Math.floor(Math.min(3, speed * 4));
+    for (let i = 0; i < grains; i++) {
+      const t = now + i * 0.018;
+      const s = makeNoise(crackleBuf, false);
+      const bp = ctx.createBiquadFilter();
+      bp.type = "bandpass";
+      bp.frequency.setValueAtTime(1900 + Math.random() * 1400, t);
+      bp.Q.value = 2.6;
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(Math.min(0.28, 0.08 + speed * 0.32), t);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.045);
+      s.connect(bp);
+      bp.connect(g);
+      connectWithReverb(g, 0, roomReverbSend, 0.16);
+      s.start(t, Math.random() * 2, 0.06);
+    }
+  }
+
+  function playMatchStrike() {
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    // 1. High-friction red phosphorus strike
+    const scrape = makeNoise(whiteBuf, false);
+    const sbp = ctx.createBiquadFilter();
+    sbp.type = "bandpass";
+    sbp.frequency.setValueAtTime(2100, now);
+    sbp.frequency.exponentialRampToValueAtTime(4200, now + 0.085);
+    sbp.Q.value = 2.4;
+    const sg = ctx.createGain();
+    sg.gain.setValueAtTime(0.0001, now);
+    sg.gain.linearRampToValueAtTime(0.36, now + 0.012);
+    sg.gain.exponentialRampToValueAtTime(0.0001, now + 0.095);
+    scrape.connect(sbp);
+    sbp.connect(sg);
+    connectWithReverb(sg, 0, roomReverbSend, 0.22);
+    scrape.start(now, Math.random(), 0.11);
+
+    // 2. Crisp phosphorus pop + sulfur ignition flare whoosh
+    const pop = makeNoise(crackleBuf, false);
+    const pbp = ctx.createBiquadFilter();
+    pbp.type = "bandpass";
+    pbp.frequency.value = 1800;
+    const pg = ctx.createGain();
+    pg.gain.setValueAtTime(0.35, now + 0.055);
+    pg.gain.exponentialRampToValueAtTime(0.0001, now + 0.14);
+    pop.connect(pbp);
+    pbp.connect(pg);
+    pg.connect(sfxGain);
+    pop.start(now + 0.055, Math.random(), 0.1);
+
+    const flare = makeNoise(pinkBuf, false);
+    const fbp = ctx.createBiquadFilter();
+    fbp.type = "bandpass";
+    fbp.frequency.setValueAtTime(520, now + 0.055);
+    fbp.frequency.exponentialRampToValueAtTime(2900, now + 0.16);
+    fbp.frequency.exponentialRampToValueAtTime(680, now + 0.46);
+    fbp.Q.value = 0.85;
+    const fg = ctx.createGain();
+    fg.gain.setValueAtTime(0.0001, now + 0.055);
+    fg.gain.linearRampToValueAtTime(0.46, now + 0.11);
+    fg.gain.exponentialRampToValueAtTime(0.0001, now + 0.52);
+    flare.connect(fbp);
+    fbp.connect(fg);
+    connectWithReverb(fg, 0, roomReverbSend, 0.25);
+    flare.start(now + 0.055, Math.random(), 0.56);
+
+    startMatchFlame();
+  }
+
+  function startMatchFlame() {
+    stopMatchFlame();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const s = makeNoise(pinkBuf, true);
+    const bp = ctx.createBiquadFilter();
+    bp.type = "bandpass";
+    bp.frequency.value = 780;
+    bp.Q.value = 0.9;
+    const lfo = ctx.createOscillator();
+    const lfoG = ctx.createGain();
+    lfo.frequency.value = 5.5;
+    lfoG.gain.value = 180;
+    lfo.connect(lfoG);
+    lfoG.connect(bp.frequency);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, now);
+    g.gain.linearRampToValueAtTime(0.11, now + 0.16);
+    s.connect(bp);
+    bp.connect(g);
+    g.connect(sfxGain);
+    s.start(now);
+    lfo.start(now);
+
+    const cr = makeNoise(crackleBuf, true);
+    const chp = ctx.createBiquadFilter();
+    chp.type = "highpass";
+    chp.frequency.value = 2600;
+    const cg = ctx.createGain();
+    cg.gain.value = 0.08;
+    cr.connect(chp);
+    chp.connect(cg);
+    cg.connect(sfxGain);
+    cr.start(now);
+
+    matchFlameHandle = { srcs: [s, lfo, cr], gain: g, crGain: cg };
+  }
+
+  function stopMatchFlame() {
+    if (!matchFlameHandle) return;
+    const h = matchFlameHandle;
+    matchFlameHandle = null;
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    h.gain.gain.setTargetAtTime(0.0001, now, 0.06);
+    h.crGain.gain.setTargetAtTime(0.0001, now, 0.04);
+    setTimeout(() => h.srcs.forEach(n => { try { n.stop(); } catch (_) {} }), 320);
+  }
+
+  // ---- Custom Sparkler (Iron-Powder Combustion & Metallic Micro-Sparks) ----
+  function startSparkler() {
+    if (sparklerHandle || !ctx) return;
+    const now = ctx.currentTime;
+
+    // Initial ignition sputter
+    const ign = makeNoise(pinkBuf, false);
+    const ibp = ctx.createBiquadFilter();
+    ibp.type = "bandpass";
+    ibp.frequency.setValueAtTime(2800, now);
+    ibp.frequency.exponentialRampToValueAtTime(5200, now + 0.25);
+    ibp.Q.value = 0.85;
+    const ig = ctx.createGain();
+    ig.gain.setValueAtTime(0.0001, now);
+    ig.gain.linearRampToValueAtTime(0.32, now + 0.05);
+    ig.gain.exponentialRampToValueAtTime(0.0001, now + 0.42);
+    ign.connect(ibp);
+    ibp.connect(ig);
+    ig.connect(sfxGain);
+    ign.start(now, 0, 0.46);
+
+    // Core sizzling combustion stream
+    const fizz = makeNoise(pinkBuf, true);
+    const fhp = ctx.createBiquadFilter();
+    fhp.type = "bandpass";
+    fhp.frequency.value = 3900;
+    fhp.Q.value = 0.65;
+    const fg = ctx.createGain();
+    fg.gain.setValueAtTime(0.0001, now);
+    fg.gain.linearRampToValueAtTime(0.22, now + 0.16);
+    fizz.connect(fhp);
+    fhp.connect(fg);
+    fg.connect(sfxGain);
+    fizz.start(now);
+
+    // Dense organic crackle layer
+    const cr = makeNoise(crackleBuf, true);
+    const chp = ctx.createBiquadFilter();
+    chp.type = "highpass";
+    chp.frequency.value = 3200;
+    const cg = ctx.createGain();
+    cg.gain.setValueAtTime(0.0001, now);
+    cg.gain.linearRampToValueAtTime(0.38, now + 0.12);
+    cr.connect(chp);
+    chp.connect(cg);
+    cg.connect(sfxGain);
+    cr.start(now);
+
+    // Stochastic metallic iron-spark pings flying off wire
+    const pings = setInterval(() => {
+      if (!ctx || !sparklerHandle) return;
+      const bursts = 1 + (Math.random() < 0.7 ? 1 : 0);
+      for (let i = 0; i < bursts; i++) {
+        const t = ctx.currentTime + Math.random() * 0.035;
+        const p = makePanner((Math.random() - 0.5) * 0.7);
+        p.connect(sfxGain);
+        const s = makeNoise(whiteBuf, false);
+        const bp = ctx.createBiquadFilter();
+        bp.type = "bandpass";
+        bp.frequency.value = 4600 + Math.random() * 5800;
+        bp.Q.value = 4.2;
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.08 + Math.random() * 0.11, t);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + 0.012 + Math.random() * 0.018);
+        s.connect(bp);
+        bp.connect(g);
+        g.connect(p);
+        s.start(t, Math.random() * 2, 0.035);
+      }
+    }, 44);
+
+    sparklerHandle = { srcs: [fizz, cr], gain: fg, crGain: cg, timer: pings };
+  }
+
+  function updateSparklerIntensity(intensity) {
+    if (!sparklerHandle || !ctx) return;
+    const clamped = Math.max(0.05, Math.min(1, intensity));
+    sparklerHandle.gain.gain.setTargetAtTime(clamped * 0.22, ctx.currentTime, 0.08);
+    sparklerHandle.crGain.gain.setTargetAtTime(clamped * 0.38, ctx.currentTime, 0.08);
+  }
+
+  function stopSparkler() {
+    if (!sparklerHandle) return;
+    const h = sparklerHandle;
+    sparklerHandle = null;
+    clearInterval(h.timer);
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    h.gain.gain.setTargetAtTime(0.0001, now, 0.12);
+    h.crGain.gain.setTargetAtTime(0.0001, now, 0.1);
+    setTimeout(() => h.srcs.forEach(n => { try { n.stop(); } catch (_) {} }), 500);
+  }
+
+  function playDarkTransition() {
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const s = makeNoise(brownBuf, false);
+    const lp = ctx.createBiquadFilter();
+    lp.type = "lowpass";
+    lp.frequency.setValueAtTime(480, now);
+    lp.frequency.exponentialRampToValueAtTime(75, now + 1.15);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, now);
+    g.gain.linearRampToValueAtTime(0.24, now + 0.18);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 1.3);
+    s.connect(lp);
+    lp.connect(g);
+    g.connect(sfxGain);
+    s.start(now, Math.random(), 1.35);
+  }
+
+  // ---- Black-Powder Fuse Sizzle ----
+  function startFuse() {
+    if (fuseHandle || !ctx) return;
+    stopMatchFlame();
+    const now = ctx.currentTime;
+    const s = makeNoise(pinkBuf, true);
+    const bp = ctx.createBiquadFilter();
+    bp.type = "bandpass";
+    bp.frequency.setValueAtTime(1650, now);
+    bp.frequency.exponentialRampToValueAtTime(3400, now + 2.4);
+    bp.Q.value = 1.7;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, now);
+    g.gain.linearRampToValueAtTime(0.28, now + 0.1);
+    s.connect(bp);
+    bp.connect(g);
+    connectWithReverb(g, 0.25, skyReverbSend, 0.2);
+    s.start(now);
+
+    const cr = makeNoise(crackleBuf, true);
+    const chp = ctx.createBiquadFilter();
+    chp.type = "bandpass";
+    chp.frequency.setValueAtTime(2800, now);
+    chp.frequency.exponentialRampToValueAtTime(4500, now + 2.4);
+    chp.Q.value = 1.4;
+    const cg = ctx.createGain();
+    cg.gain.value = 0.42;
+    cr.connect(chp);
+    chp.connect(cg);
+    cg.connect(sfxGain);
+    cr.start(now);
+
+    fuseHandle = { srcs: [s, cr], gain: g, crGain: cg };
+  }
+
+  function stopFuse() {
+    if (!fuseHandle) return;
+    const h = fuseHandle;
+    fuseHandle = null;
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    h.gain.gain.setTargetAtTime(0.0001, now, 0.05);
+    h.crGain.gain.setTargetAtTime(0.0001, now, 0.04);
+    setTimeout(() => h.srcs.forEach(n => { try { n.stop(); } catch (_) {} }), 250);
+  }
+
+  // ---- REDESIGNED BESPOKE PHYSICAL FIREWORKS ENGINE ----
+  function playMortarLaunch(pan = 0, big = true, withWhistle = false) {
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const bus = ctx.createGain();
+    bus.gain.value = 1.0;
+    const p = makePanner(pan);
+    bus.connect(p);
+    p.connect(sfxGain);
+    const rev = ctx.createGain();
+    rev.gain.value = big ? 0.52 : 0.36;
+    p.connect(rev);
+    rev.connect(skyReverbSend);
+
+    // 1. Hollow mortar tube ignition crack (2ms black-powder snap)
+    const crack = makeNoise(whiteBuf, false);
+    const cbp = ctx.createBiquadFilter();
+    cbp.type = "bandpass";
+    cbp.frequency.value = big ? 1350 : 1650;
+    cbp.Q.value = 0.9;
+    const cg = ctx.createGain();
+    cg.gain.setValueAtTime(big ? 0.58 : 0.34, now);
+    cg.gain.exponentialRampToValueAtTime(0.0001, now + 0.045);
+    crack.connect(cbp);
+    cbp.connect(cg);
+    cg.connect(bus);
+    crack.start(now, Math.random(), 0.055);
+
+    // 2. Hollow tube chest resonance (wooden/steel mortar cylinder "BWOOMP!")
+    const tube = ctx.createOscillator();
+    tube.type = "sine";
+    tube.frequency.setValueAtTime(big ? 148 : 172, now);
+    tube.frequency.exponentialRampToValueAtTime(big ? 36 : 48, now + (big ? 0.28 : 0.18));
+    const tubeG = ctx.createGain();
+    tubeG.gain.setValueAtTime(big ? 0.72 : 0.42, now);
+    tubeG.gain.exponentialRampToValueAtTime(0.0001, now + (big ? 0.36 : 0.22));
+    tube.connect(tubeG);
+    tubeG.connect(bus);
+    tube.start(now);
+    tube.stop(now + 0.4);
+
+    // Tube air pressure blast
+    const blast = makeNoise(brownBuf, false);
+    const blp = ctx.createBiquadFilter();
+    blp.type = "lowpass";
+    blp.frequency.setValueAtTime(big ? 760 : 580, now);
+    blp.frequency.exponentialRampToValueAtTime(95, now + (big ? 0.36 : 0.24));
+    const bg = ctx.createGain();
+    bg.gain.setValueAtTime(big ? 0.65 : 0.36, now);
+    bg.gain.exponentialRampToValueAtTime(0.0001, now + (big ? 0.4 : 0.28));
+    blast.connect(blp);
+    blp.connect(bg);
+    bg.connect(bus);
+    blast.start(now, Math.random(), 0.45);
+
+    // 3. Rising shell tearing through night air (Doppler rush fading at apogee)
+    const riseDur = big ? 1.05 : 0.88;
+    const rush = makeNoise(pinkBuf, false);
+    const rbp = ctx.createBiquadFilter();
+    rbp.type = "bandpass";
+    rbp.frequency.setValueAtTime(580, now + 0.03);
+    rbp.frequency.exponentialRampToValueAtTime(2200, now + riseDur * 0.42);
+    rbp.frequency.exponentialRampToValueAtTime(860, now + riseDur);
+    rbp.Q.value = 1.65;
+    const rg = ctx.createGain();
+    rg.gain.setValueAtTime(0.0001, now + 0.03);
+    rg.gain.linearRampToValueAtTime(big ? 0.22 : 0.13, now + 0.14);
+    rg.gain.exponentialRampToValueAtTime(0.0001, now + riseDur);
+    rush.connect(rbp);
+    rbp.connect(rg);
+    rg.connect(bus);
+    rush.start(now + 0.03, Math.random(), riseDur + 0.08);
+
+    // Optional organic comet tail whistle (only on select shells so it feels authentic!)
+    if (withWhistle) {
+      const w = ctx.createOscillator();
+      w.type = "sine";
+      const fStart = 520 + Math.random() * 140;
+      w.frequency.setValueAtTime(fStart, now + 0.05);
+      w.frequency.exponentialRampToValueAtTime(fStart * 2.55, now + riseDur * 0.82);
+      w.frequency.exponentialRampToValueAtTime(fStart * 1.9, now + riseDur);
+      const wg = ctx.createGain();
+      wg.gain.setValueAtTime(0.0001, now + 0.05);
+      wg.gain.linearRampToValueAtTime(0.04, now + 0.22);
+      wg.gain.exponentialRampToValueAtTime(0.0001, now + riseDur);
+      w.connect(wg);
+      wg.connect(bus);
+      w.start(now + 0.05);
+      w.stop(now + riseDur + 0.04);
+    }
+  }
+
+  function playFireworkBurst(style = "peony", pan = 0, distScale = 1.0) {
+    if (!ctx) return;
+    const now = ctx.currentTime;
+
+    // Master bus for this single shell with stereo pan + open riverside sky reverb
+    const bus = ctx.createGain();
+    bus.gain.value = 1.0;
+    const p = makePanner(pan);
+    bus.connect(p);
+    p.connect(sfxGain);
+    const rev = ctx.createGain();
+    rev.gain.value = 0.72 * distScale; // lush riverside building reflections!
+    p.connect(rev);
+    rev.connect(skyReverbSend);
+
+    // 1. Sharp Aerial Shell Break Crack ("BRACK!") with subtle saturation punch
+    const shaper = ctx.createWaveShaper();
+    shaper.curve = satCurve;
+    shaper.connect(bus);
+
+    const crack = makeNoise(whiteBuf, false);
+    const cbp = ctx.createBiquadFilter();
+    cbp.type = "bandpass";
+    cbp.frequency.setValueAtTime(style === "willow" ? 1350 : 1950, now);
+    cbp.Q.value = 0.55;
+    const cg = ctx.createGain();
+    cg.gain.setValueAtTime(0.0001, now);
+    cg.gain.linearRampToValueAtTime((style === "willow" ? 0.56 : 0.78) * distScale, now + 0.004);
+    cg.gain.exponentialRampToValueAtTime(0.0001, now + (style === "willow" ? 0.24 : 0.16));
+    crack.connect(cbp);
+    cbp.connect(cg);
+    cg.connect(shaper);
+    crack.start(now, Math.random() * 1.5, 0.28);
+
+    // 2. Massive Chest-Thumping Shockwave Boom (slightly delayed ~28ms like real acoustics!)
+    const tBoom = now + 0.025;
+    const sub = ctx.createOscillator();
+    sub.type = "sine";
+    sub.frequency.setValueAtTime(style === "peony" ? 84 : 72, tBoom);
+    sub.frequency.exponentialRampToValueAtTime(22, tBoom + 0.65);
+    const sg = ctx.createGain();
+    sg.gain.setValueAtTime(0.0001, tBoom);
+    sg.gain.linearRampToValueAtTime(0.88 * distScale, tBoom + 0.018);
+    sg.gain.exponentialRampToValueAtTime(0.0001, tBoom + 0.85);
+    sub.connect(sg);
+    sg.connect(bus);
+    sub.start(tBoom);
+    sub.stop(tBoom + 0.9);
+
+    // Rolling atmospheric thunder tail
+    const boom = makeNoise(brownBuf, false);
+    const blp = ctx.createBiquadFilter();
+    blp.type = "lowpass";
+    blp.frequency.setValueAtTime(style === "willow" ? 560 : 880, tBoom);
+    blp.frequency.exponentialRampToValueAtTime(82, tBoom + (style === "willow" ? 2.1 : 1.55));
+    const bg = ctx.createGain();
+    bg.gain.setValueAtTime(0.0001, tBoom);
+    bg.gain.linearRampToValueAtTime(0.95 * distScale, tBoom + 0.022);
+    bg.gain.exponentialRampToValueAtTime(0.0001, tBoom + (style === "willow" ? 2.3 : 1.7));
+    boom.connect(blp);
+    blp.connect(bg);
+    bg.connect(bus);
+    boom.start(tBoom, Math.random() * 1.5, 2.4);
+
+    // 3. Expanding Star-Ring Burn Tail (different physics per shell!)
+    if (style === "willow") {
+      // Golden cascading willow embers gently sweeping downward over 2.2s
+      const tail = makeNoise(pinkBuf, false);
+      const tbp = ctx.createBiquadFilter();
+      tbp.type = "bandpass";
+      tbp.frequency.setValueAtTime(4200, now + 0.14);
+      tbp.frequency.exponentialRampToValueAtTime(1450, now + 2.25);
+      tbp.Q.value = 0.8;
+      const tg = ctx.createGain();
+      tg.gain.setValueAtTime(0.0001, now + 0.14);
+      tg.gain.linearRampToValueAtTime(0.24 * distScale, now + 0.34);
+      tg.gain.exponentialRampToValueAtTime(0.0001, now + 2.35);
+      tail.connect(tbp);
+      tbp.connect(tg);
+      tg.connect(bus);
+      tail.start(now + 0.14, Math.random(), 2.45);
+
+      const cr = makeNoise(crackleBuf, false);
+      const chp = ctx.createBiquadFilter();
+      chp.type = "highpass";
+      chp.frequency.value = 3400;
+      const crg = ctx.createGain();
+      crg.gain.setValueAtTime(0.0001, now + 0.18);
+      crg.gain.linearRampToValueAtTime(0.32 * distScale, now + 0.42);
+      crg.gain.exponentialRampToValueAtTime(0.0001, now + 2.1);
+      cr.connect(chp);
+      chp.connect(crg);
+      crg.connect(bus);
+      cr.start(now + 0.18, Math.random(), 2.2);
+
+    } else if (style === "crackle") {
+      // Dragon Eggs / Crossette swarm: pause, then stereo-scattered rapid mini-snaps!
+      const count = 16;
+      for (let i = 0; i < count; i++) {
+        const dt = 0.32 + Math.random() * 0.78;
+        const t = now + dt;
+        const sp = makeNoise(whiteBuf, false);
+        const sbp = ctx.createBiquadFilter();
+        sbp.type = "bandpass";
+        sbp.frequency.value = 2600 + Math.random() * 4400;
+        sbp.Q.value = 2.4;
+        const spg = ctx.createGain();
+        const amp = (0.14 + Math.random() * 0.16) * distScale;
+        spg.gain.setValueAtTime(amp, t);
+        spg.gain.exponentialRampToValueAtTime(0.0001, t + 0.022 + Math.random() * 0.032);
+        const mp = makePanner(Math.max(-1, Math.min(1, pan + (Math.random() - 0.5) * 0.9)));
+        sp.connect(sbp);
+        sbp.connect(spg);
+        spg.connect(mp);
+        mp.connect(sfxGain);
+        const mrev = ctx.createGain();
+        mrev.gain.value = 0.35;
+        mp.connect(mrev);
+        mrev.connect(skyReverbSend);
+        sp.start(t, Math.random() * 2, 0.065);
+      }
+
+    } else {
+      // Peony / Word-formation burst: bright sparkling expansion ring + crystalline air shimmer
+      const count = style === "word" ? 12 : 8;
+      for (let i = 0; i < count; i++) {
+        const dt = 0.1 + Math.random() * 0.55;
+        const t = now + dt;
+        const sp = makeNoise(crackleBuf, false);
+        const sbp = ctx.createBiquadFilter();
+        sbp.type = "bandpass";
+        sbp.frequency.value = 3400 + Math.random() * 3600;
+        sbp.Q.value = 2.0;
+        const spg = ctx.createGain();
+        spg.gain.setValueAtTime(0.18 * distScale, t);
+        spg.gain.exponentialRampToValueAtTime(0.0001, t + 0.09);
+        sp.connect(sbp);
+        sbp.connect(spg);
+        spg.connect(bus);
+        sp.start(t, Math.random() * 2, 0.11);
+      }
+      if (style === "word") {
+        // Subtle organic stardust air shimmer (no cheesy synth!)
+        const sh = makeNoise(pinkBuf, false);
+        const shp = ctx.createBiquadFilter();
+        shp.type = "bandpass";
+        shp.frequency.setValueAtTime(2400, now + 0.25);
+        shp.frequency.exponentialRampToValueAtTime(6400, now + 1.05);
+        shp.Q.value = 2.2;
+        const shg = ctx.createGain();
+        shg.gain.setValueAtTime(0.0001, now + 0.25);
+        shg.gain.linearRampToValueAtTime(0.11 * distScale, now + 0.45);
+        shg.gain.exponentialRampToValueAtTime(0.0001, now + 1.35);
+        sh.connect(shp);
+        shp.connect(shg);
+        shg.connect(bus);
+        sh.start(now + 0.25, Math.random(), 1.4);
+      }
+    }
+  }
+
+  function startFireworkShow() {
+    if (fireworkTimer) return;
+    stopFuse();
+
+    // Grand opening salute shell
+    playMortarLaunch(0, true, false);
+    setTimeout(() => {
+      if (scene === 2) playFireworkBurst("word", 0, 1.0);
+    }, 1150);
+
+    // Richly varied natural fireworks choreography
+    const styles = ["peony", "willow", "crackle", "word"];
+    const scheduleNext = () => {
+      if (!ctx || scene !== 2) return;
+      const r = Math.random();
+      const pan = (Math.random() - 0.5) * 1.45;
+      const style = styles[Math.floor(Math.random() * styles.length)];
+      const big = r > 0.65;
+      const dist = big ? 0.94 : 0.62 + Math.random() * 0.28;
+      const whistle = Math.random() < 0.28;
+
+      playMortarLaunch(pan, big, whistle);
+      const flightMs = (big ? 1080 : 880) + Math.random() * 140;
+      setTimeout(() => {
+        if (scene === 2) playFireworkBurst(style, pan, dist);
+      }, flightMs);
+
+      // Occasionally fire a paired twin shell offset by 260ms!
+      if (Math.random() < 0.34) {
+        const pan2 = Math.max(-0.9, Math.min(0.9, -pan * 0.75 + (Math.random() - 0.5) * 0.3));
+        setTimeout(() => {
+          if (scene !== 2) return;
+          playMortarLaunch(pan2, false, false);
+          setTimeout(() => {
+            if (scene === 2) playFireworkBurst(Math.random() < 0.5 ? "crackle" : "peony", pan2, 0.72);
+          }, 860);
+        }, 280);
+      }
+
+      const nextDelay = 1550 + Math.random() * 950;
+      fireworkTimer = setTimeout(scheduleNext, nextDelay);
+    };
+
+    fireworkTimer = setTimeout(scheduleNext, 1850);
+  }
+
+  function stopFireworkShow() {
+    if (!fireworkTimer) return;
+    clearTimeout(fireworkTimer);
+    fireworkTimer = null;
+  }
+
+  function playSmokeHiss() {
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const s = makeNoise(pinkBuf, false);
+    const bp = ctx.createBiquadFilter();
+    bp.type = "bandpass";
+    bp.frequency.setValueAtTime(1900, now);
+    bp.frequency.exponentialRampToValueAtTime(720, now + 1.8);
+    bp.Q.value = 1.3;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, now);
+    g.gain.linearRampToValueAtTime(0.075, now + 0.16);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 2.0);
+    s.connect(bp);
+    bp.connect(g);
+    connectWithReverb(g, 0, skyReverbSend, 0.38);
+    s.start(now, Math.random(), 2.1);
+  }
+
+  // ---- Envelope, Wax Seal & Letter (Granular Paper Physics) ----
+  function playIrisOpen() {
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const s = makeNoise(pinkBuf, false);
+    const bp = ctx.createBiquadFilter();
+    bp.type = "bandpass";
+    bp.frequency.setValueAtTime(240, now);
+    bp.frequency.exponentialRampToValueAtTime(980, now + 0.85);
+    bp.Q.value = 1.1;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, now);
+    g.gain.linearRampToValueAtTime(0.1, now + 0.25);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 1.1);
+    s.connect(bp);
+    bp.connect(g);
+    connectWithReverb(g, 0, roomReverbSend, 0.3);
+    s.start(now, Math.random(), 1.15);
+  }
+
+  function playWaxSealBreak() {
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    // Fingertip cushion press
+    const th = ctx.createOscillator();
+    th.type = "sine";
+    th.frequency.setValueAtTime(195, now);
+    th.frequency.exponentialRampToValueAtTime(68, now + 0.055);
+    const tg = ctx.createGain();
+    tg.gain.setValueAtTime(0.24, now);
+    tg.gain.exponentialRampToValueAtTime(0.0001, now + 0.07);
+    th.connect(tg);
+    connectWithReverb(tg, 0, roomReverbSend, 0.25);
+    th.start(now);
+    th.stop(now + 0.078);
+
+    // Primary brittle wax snap
+    const snap = makeNoise(whiteBuf, false);
+    const hp = ctx.createBiquadFilter();
+    hp.type = "bandpass";
+    hp.frequency.setValueAtTime(2850, now + 0.012);
+    hp.Q.value = 2.9;
+    const sg = ctx.createGain();
+    sg.gain.setValueAtTime(0.36, now + 0.012);
+    sg.gain.exponentialRampToValueAtTime(0.0001, now + 0.068);
+    snap.connect(hp);
+    hp.connect(sg);
+    connectWithReverb(sg, 0, roomReverbSend, 0.32);
+    snap.start(now + 0.012, Math.random(), 0.08);
+
+    // Tiny tumbling wax flake crumbs
+    [0.062, 0.11, 0.145].forEach((dt, i) => {
+      const t = now + dt;
+      const c = makeNoise(whiteBuf, false);
+      const bp = ctx.createBiquadFilter();
+      bp.type = "bandpass";
+      bp.frequency.value = 3400 + i * 520;
+      bp.Q.value = 3.6;
+      const cg = ctx.createGain();
+      cg.gain.setValueAtTime(0.12 - i * 0.03, t);
+      cg.gain.exponentialRampToValueAtTime(0.0001, t + 0.032);
+      c.connect(bp);
+      bp.connect(cg);
+      connectWithReverb(cg, (i - 1) * 0.15, roomReverbSend, 0.28);
+      c.start(t, Math.random(), 0.04);
+    });
+  }
+
+  function playPaperGrain(speed = 0.25, baseFreq = 1800, dur = 0.11) {
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const layers = 2;
+    for (let i = 0; i < layers; i++) {
+      const t = now + i * 0.022;
+      const s = makeNoise(pinkBuf, false);
+      const bp = ctx.createBiquadFilter();
+      bp.type = "bandpass";
+      bp.frequency.setValueAtTime(baseFreq * (i === 0 ? 0.88 : 1.24) + (Math.random() - 0.5) * 320, t);
+      bp.Q.value = i === 0 ? 1.4 : 2.3;
+      const vol = Math.min(0.28, 0.06 + speed * 0.36) * (i === 0 ? 1 : 0.65);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.linearRampToValueAtTime(vol, t + 0.018);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      s.connect(bp);
+      bp.connect(g);
+      connectWithReverb(g, 0, roomReverbSend, 0.22);
+      s.start(t, Math.random() * 2, dur + 0.03);
+    }
+  }
+
+  function playPaperUnfold() {
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    [0, 0.14, 0.31].forEach((dt, i) => {
+      const t = now + dt;
+      const s = makeNoise(pinkBuf, false);
+      const bp = ctx.createBiquadFilter();
+      bp.type = "bandpass";
+      bp.frequency.setValueAtTime(1250 + i * 340, t);
+      bp.frequency.linearRampToValueAtTime(2400 + i * 240, t + 0.16);
+      bp.Q.value = 1.5;
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.linearRampToValueAtTime(0.24 - i * 0.04, t + 0.038);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.24);
+      s.connect(bp);
+      bp.connect(g);
+      connectWithReverb(g, (i - 1) * 0.1, roomReverbSend, 0.26);
+      s.start(t, Math.random() * 2, 0.28);
+    });
+  }
+
+  function playPageFlip() {
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    // Crisp corner flick
+    const l = makeNoise(whiteBuf, false);
+    const lbp = ctx.createBiquadFilter();
+    lbp.type = "bandpass";
+    lbp.frequency.setValueAtTime(2900, now);
+    lbp.Q.value = 2.0;
+    const lg = ctx.createGain();
+    lg.gain.setValueAtTime(0.16, now);
+    lg.gain.exponentialRampToValueAtTime(0.0001, now + 0.052);
+    l.connect(lbp);
+    lbp.connect(lg);
+    connectWithReverb(lg, -0.1, roomReverbSend, 0.22);
+    l.start(now, Math.random(), 0.065);
+
+    // Sweeping paper arc air displacement
+    const sw = makeNoise(pinkBuf, false);
+    const sbp = ctx.createBiquadFilter();
+    sbp.type = "bandpass";
+    sbp.frequency.setValueAtTime(980, now + 0.035);
+    sbp.frequency.exponentialRampToValueAtTime(3000, now + 0.17);
+    sbp.frequency.exponentialRampToValueAtTime(1180, now + 0.35);
+    sbp.Q.value = 1.15;
+    const sg = ctx.createGain();
+    sg.gain.setValueAtTime(0.0001, now + 0.035);
+    sg.gain.linearRampToValueAtTime(0.32, now + 0.12);
+    sg.gain.exponentialRampToValueAtTime(0.0001, now + 0.39);
+    sw.connect(sbp);
+    sbp.connect(sg);
+    connectWithReverb(sg, 0.05, roomReverbSend, 0.28);
+    sw.start(now + 0.035, Math.random(), 0.43);
+  }
+
+  function playPaperFall() {
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const s = makeNoise(pinkBuf, false);
+    const bp = ctx.createBiquadFilter();
+    bp.type = "bandpass";
+    bp.frequency.setValueAtTime(1400, now);
+    bp.frequency.exponentialRampToValueAtTime(520, now + 0.46);
+    bp.Q.value = 1.25;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, now);
+    g.gain.linearRampToValueAtTime(0.22, now + 0.08);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.5);
+    s.connect(bp);
+    bp.connect(g);
+    connectWithReverb(g, 0, roomReverbSend, 0.25);
+    s.start(now, Math.random(), 0.54);
+  }
+
+  // ---- Vintage SLR Film Camera & Photo Viewer ----
+  function playCameraSettle() {
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const th = ctx.createOscillator();
+    th.type = "sine";
+    th.frequency.setValueAtTime(132, now + 0.2);
+    th.frequency.exponentialRampToValueAtTime(48, now + 0.38);
+    const tg = ctx.createGain();
+    tg.gain.setValueAtTime(0.0001, now + 0.2);
+    tg.gain.linearRampToValueAtTime(0.18, now + 0.23);
+    tg.gain.exponentialRampToValueAtTime(0.0001, now + 0.44);
+    th.connect(tg);
+    connectWithReverb(tg, 0, roomReverbSend, 0.25);
+    th.start(now + 0.2);
+    th.stop(now + 0.46);
+  }
+
+  function playCameraTick() {
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    // Fine brass ratchet detent click
+    const o = ctx.createOscillator();
+    o.type = "triangle";
+    o.frequency.setValueAtTime(2400 + Math.random() * 450, now);
+    o.frequency.exponentialRampToValueAtTime(920, now + 0.018);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.095, now);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.022);
+    o.connect(g);
+    connectWithReverb(g, 0, roomReverbSend, 0.2);
+    o.start(now);
+    o.stop(now + 0.026);
+  }
+
+  function playCameraShutter() {
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    // 1. Helicoid lens focus slide
+    const f = makeNoise(pinkBuf, false);
+    const fbp = ctx.createBiquadFilter();
+    fbp.type = "bandpass";
+    fbp.frequency.setValueAtTime(950, now);
+    fbp.frequency.linearRampToValueAtTime(1550, now + 0.14);
+    fbp.Q.value = 3.2;
+    const fg = ctx.createGain();
+    fg.gain.setValueAtTime(0.0001, now);
+    fg.gain.linearRampToValueAtTime(0.12, now + 0.03);
+    fg.gain.exponentialRampToValueAtTime(0.0001, now + 0.16);
+    f.connect(fbp);
+    fbp.connect(fg);
+    connectWithReverb(fg, 0, roomReverbSend, 0.2);
+    f.start(now, Math.random(), 0.18);
+
+    // 2. Classic SLR mirror slap ("KA-")
+    const t1 = now + 0.16;
+    const c1 = makeNoise(whiteBuf, false);
+    const hp1 = ctx.createBiquadFilter();
+    hp1.type = "bandpass";
+    hp1.frequency.value = 3600;
+    hp1.Q.value = 2.0;
+    const g1 = ctx.createGain();
+    g1.gain.setValueAtTime(0.46, t1);
+    g1.gain.exponentialRampToValueAtTime(0.0001, t1 + 0.038);
+    c1.connect(hp1);
+    hp1.connect(g1);
+    connectWithReverb(g1, 0, roomReverbSend, 0.3);
+    c1.start(t1, Math.random(), 0.048);
+
+    const body = ctx.createOscillator();
+    body.type = "sine";
+    body.frequency.setValueAtTime(185, t1);
+    body.frequency.exponentialRampToValueAtTime(52, t1 + 0.068);
+    const bg = ctx.createGain();
+    bg.gain.setValueAtTime(0.36, t1);
+    bg.gain.exponentialRampToValueAtTime(0.0001, t1 + 0.085);
+    body.connect(bg);
+    connectWithReverb(bg, 0, roomReverbSend, 0.25);
+    body.start(t1);
+    body.stop(t1 + 0.095);
+
+    // 3. Focal-plane shutter curtain return ("-CHUNK!")
+    const t2 = t1 + 0.072;
+    const c2 = makeNoise(whiteBuf, false);
+    const bp2 = ctx.createBiquadFilter();
+    bp2.type = "bandpass";
+    bp2.frequency.value = 2700;
+    bp2.Q.value = 2.1;
+    const g2 = ctx.createGain();
+    g2.gain.setValueAtTime(0.38, t2);
+    g2.gain.exponentialRampToValueAtTime(0.0001, t2 + 0.046);
+    c2.connect(bp2);
+    bp2.connect(g2);
+    connectWithReverb(g2, 0, roomReverbSend, 0.28);
+    c2.start(t2, Math.random(), 0.056);
+
+    // 4. Mechanical brass-gear film advance wind lever
+    const tw = t2 + 0.095;
+    const wind = makeNoise(pinkBuf, false);
+    const wbp = ctx.createBiquadFilter();
+    wbp.type = "bandpass";
+    wbp.frequency.setValueAtTime(1200, tw);
+    wbp.frequency.linearRampToValueAtTime(2100, tw + 0.25);
+    wbp.Q.value = 2.4;
+    const wg = ctx.createGain();
+    wg.gain.setValueAtTime(0.0001, tw);
+    wg.gain.linearRampToValueAtTime(0.18, tw + 0.04);
+    wg.gain.exponentialRampToValueAtTime(0.0001, tw + 0.29);
+    wind.connect(wbp);
+    wbp.connect(wg);
+    connectWithReverb(wg, 0, roomReverbSend, 0.22);
+    wind.start(tw, Math.random(), 0.34);
+  }
+
+  function playFilmAdvance(dir = 1) {
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const c = makeNoise(whiteBuf, false);
+    const bp = ctx.createBiquadFilter();
+    bp.type = "bandpass";
+    bp.frequency.value = dir > 0 ? 3050 : 2450;
+    bp.Q.value = 3.2;
+    const cg = ctx.createGain();
+    cg.gain.setValueAtTime(0.22, now);
+    cg.gain.exponentialRampToValueAtTime(0.0001, now + 0.03);
+    c.connect(bp);
+    bp.connect(cg);
+    connectWithReverb(cg, 0, roomReverbSend, 0.2);
+    c.start(now, Math.random(), 0.038);
+
+    const s = makeNoise(pinkBuf, false);
+    const sbp = ctx.createBiquadFilter();
+    sbp.type = "bandpass";
+    sbp.frequency.setValueAtTime(dir > 0 ? 1050 : 1550, now + 0.02);
+    sbp.frequency.linearRampToValueAtTime(dir > 0 ? 1850 : 920, now + 0.22);
+    sbp.Q.value = 1.7;
+    const sg = ctx.createGain();
+    sg.gain.setValueAtTime(0.0001, now + 0.02);
+    sg.gain.linearRampToValueAtTime(0.2, now + 0.055);
+    sg.gain.exponentialRampToValueAtTime(0.0001, now + 0.24);
+    s.connect(sbp);
+    sbp.connect(sg);
+    connectWithReverb(sg, dir * 0.14, roomReverbSend, 0.22);
+    s.start(now + 0.02, Math.random(), 0.28);
+  }
+
+  function startSparkleChimes() {
+    if (sparkleChimeTimer) return;
+    const scale = [1046.5, 1174.66, 1318.5, 1567.98];
+    sparkleChimeTimer = setInterval(() => {
+      if (!ctx || scene !== 4 || prevSparkleCount === 0 || Math.random() > 0.45) return;
+      const f = scale[Math.floor(Math.random() * scale.length)];
+      playSoftGlassTone([f], 1.35, 0.014);
+    }, 2400);
+  }
+
+  function stopSparkleChimes() {
+    if (!sparkleChimeTimer) return;
+    clearInterval(sparkleChimeTimer);
+    sparkleChimeTimer = null;
+  }
+
+  function resetAllState() {
+    stopMatchFlame();
+    stopSparkler();
+    stopFuse();
+    stopFireworkShow();
+    stopSparkleChimes();
+    scene = 1;
+    matchboxOpened = false;
+    matchLit = false;
+    matchDragging = false;
+    shutterFired = false;
+    fuseTriggered = false;
+    showStarted = false;
+    waitFired = false;
+    darkFired = false;
+    sealBroken = false;
+    flapDone = false;
+    pullDone = false;
+    unfoldDone = false;
+    enteredCityAfterDark = false;
+    enteredCamAfterLetter = false;
+    scene3Sub = "iris";
+    setAmbience("village");
+  }
+
+  // ---- Non-blocking Capture Gesture Listeners ----
+  window.addEventListener("pointerdown", e => {
+    initAudio();
+    if (e.target === btn) return;
+
+    dragStartX = e.clientX;
+    dragStartY = e.clientY;
+    dragMoved = 0;
+    lastPtr = { x: e.clientX, y: e.clientY, t: e.timeStamp };
+
+    if (scene === 1 || scene === 2) {
+      if (!matchboxOpened && !sparklerHandle && !fuseHandle && !showStarted) {
+        matchboxOpened = true;
+        playMatchboxOpen();
+      } else if (matchboxOpened && !sparklerHandle && !fuseHandle && !showStarted) {
+        matchDragging = true;
+        playMatchPickup();
+      }
+    } else if (scene === 3) {
+      if (!sealBroken && scene3Sub === "seal") {
+        sealBroken = true;
+        scene3Sub = "flap";
+        playWaxSealBreak();
+      }
+    }
+  }, true);
+
+  window.addEventListener("pointermove", e => {
+    if (!ctx || !lastPtr || e.target === btn) return;
+    const dx = e.clientX - lastPtr.x;
+    const dy = e.clientY - lastPtr.y;
+    const dist = Math.hypot(dx, dy);
+    const dt = Math.max(8, e.timeStamp - lastPtr.t);
+    const speed = dist / dt;
+    dragMoved += dist;
+    lastPtr = { x: e.clientX, y: e.clientY, t: e.timeStamp };
+
+    if ((scene === 1 || scene === 2) && matchDragging && !sparklerHandle && !fuseHandle && !showStarted) {
+      const now = performance.now();
+      if (!matchLit) {
+        if (speed > 0.25 && dragMoved > 26) {
+          matchLit = true;
+          playMatchStrike();
+        } else if (dist > 6 && now - lastScratchTime > 95) {
+          lastScratchTime = now;
+          playMatchScratch(speed);
+        }
+      }
+    } else if (scene === 3) {
+      const now = performance.now();
+      if (dist > 4 && now - lastPaperTime > 72 && (scene3Sub === "flap" || scene3Sub === "pull" || scene3Sub === "unfold")) {
+        lastPaperTime = now;
+        const pitch = scene3Sub === "flap" ? 1320 : scene3Sub === "pull" ? 2150 : 1780;
+        playPaperGrain(speed, pitch, 0.11);
+      }
+      if (scene3Sub === "flap" && (dragStartY - e.clientY) > innerHeight * 0.18 && !flapDone) {
+        flapDone = true;
+        scene3Sub = "pull";
+      } else if (scene3Sub === "pull" && (dragStartY - e.clientY) > innerHeight * 0.18 && !pullDone) {
+        pullDone = true;
+        scene3Sub = "unfold";
+        playPaperUnfold();
+      }
+    } else if (scene === 4 && prevSparkleCount === 0 && !shutterFired) {
+      camTurnAccum += Math.abs(dx);
+      const now = performance.now();
+      if (camTurnAccum > 26 && now - lastCamTickTime > 68) {
+        camTurnAccum = 0;
+        lastCamTickTime = now;
+        playCameraTick();
+      }
+    }
+  }, true);
+
+  window.addEventListener("pointerup", e => {
+    if (!ctx || e.target === btn) return;
+    const totalDx = e.clientX - dragStartX;
+
+    if (scene === 1 || scene === 2) {
+      matchDragging = false;
+      if (scene === 2 && matchLit && !fuseTriggered && !showStarted) {
+        if (dragMoved > 15 && e.clientY > innerHeight * 0.35 && e.clientX > innerWidth * 0.3) {
+          fuseTriggered = true;
+          startFuse();
+          setTimeout(() => {
+            if (scene === 2 && !showStarted) {
+              showStarted = true;
+              startFireworkShow();
+            }
+          }, 2350);
+        }
+      }
+    } else if (scene === 3) {
+      if (scene3Sub === "unfold" && !unfoldDone && dragMoved < 18) {
+        unfoldDone = true;
+        scene3Sub = "read";
+        playPaperUnfold();
+      } else if (scene3Sub === "read" && dragMoved < 18 && e.target.id !== "next") {
+        playPageFlip();
+      }
+    } else if (scene === 4 && prevSparkleCount > 0) {
+      if (Math.abs(totalDx) > 40) {
+        playFilmAdvance(totalDx < 0 ? 1 : -1);
+      } else if (e.clientY > innerHeight * 0.68) {
+        if (e.clientY > innerHeight * 0.84 && Math.abs(e.clientX - innerWidth / 2) < innerWidth * 0.25) {
+          playSoftGlassTone([523.25, 659.25, 783.99], 1.2, 0.028);
+          setTimeout(resetAllState, 80);
+        } else {
+          playFilmAdvance(e.clientX > innerWidth / 2 ? 1 : -1);
+        }
+      }
+    }
+    lastPtr = null;
+  }, true);
+
+  window.addEventListener("pointercancel", () => {
+    matchDragging = false;
+    lastPtr = null;
+  }, true);
+
+  const nextBtn = document.getElementById("next");
+  if (nextBtn) {
+    nextBtn.addEventListener("click", () => {
+      initAudio();
+      if (nextBtn.textContent && nextBtn.textContent.includes("เก็บ")) {
+        scene3Sub = "fall";
+        playPaperFall();
+      } else {
+        playPageFlip();
+      }
+    }, true);
+  }
+  const againBtn = document.getElementById("again");
+  if (againBtn) {
+    againBtn.addEventListener("click", () => {
+      initAudio();
+      playSoftGlassTone([523.25, 659.25, 783.99], 1.2, 0.028);
+      resetAllState();
+    }, true);
+  }
+
+  // ---- Non-invasive DOM State Observer Loop ----
+  function pollDom() {
+    requestAnimationFrame(pollDom);
+    if (!ctx) return;
+
+    const loadEl = document.getElementById("load");
+    if (!loadEl && !seenLoadRemoved) {
+      seenLoadRemoved = true;
+      if (scene === 0) {
+        scene = 1;
+        setAmbience("village");
+        playSoftGlassTone([523.25, 659.25, 783.99, 1046.5], 1.6, 0.028);
+      }
+    }
+
+    const helloEl = document.getElementById("hello");
+    const helloOp = helloEl ? parseFloat(helloEl.style.opacity || "0") : 0;
+    if (scene === 0 && helloOp > 0.5 && prevHelloOp <= 0.5) {
+      scene = 1;
+      setAmbience("village");
+    }
+    prevHelloOp = helloOp;
+
+    const shadeEl = document.getElementById("shade");
+    const shadeOp = shadeEl ? parseFloat(shadeEl.style.opacity || "0") : 0;
+    if (scene === 1) {
+      if (shadeOp > 0.01 && prevShadeOp <= 0.01) {
+        stopMatchFlame();
+        startSparkler();
+      } else if (shadeOp > 0.01 && sparklerHandle) {
+        updateSparklerIntensity(Math.max(0.25, 1 - shadeOp * 0.72));
+      } else if (shadeOp <= 0.01 && prevShadeOp > 0.01) {
+        stopSparkler();
+      }
+    }
+    prevShadeOp = shadeOp;
+
+    const waitEl = document.getElementById("wait");
+    const waitOp = waitEl ? parseFloat(waitEl.style.opacity || "0") : 0;
+    if (waitOp > 0.25 && !waitFired) {
+      waitFired = true;
+      playSoftGlassTone([440, 587.33], 0.9, 0.042);
+    }
+
+    const blackEl = document.getElementById("black");
+    const blackOp = blackEl ? parseFloat(blackEl.style.opacity || "0") : 0;
+
+    if (scene === 1 && blackOp > 0.2 && prevBlackOp <= 0.2 && !darkFired) {
+      darkFired = true;
+      stopSparkler();
+      stopMatchFlame();
+      playDarkTransition();
+    }
+
+    if (scene === 1 && darkFired && waitFired && blackOp < 0.8 && prevBlackOp >= 0.8 && !enteredCityAfterDark) {
+      enteredCityAfterDark = true;
+      scene = 2;
+      matchboxOpened = false;
+      matchLit = false;
+      fuseTriggered = false;
+      showStarted = false;
+      setAmbience("city");
+    }
+
+    if (scene === 2 && showStarted && blackOp > 0.15 && prevBlackOp <= 0.15) {
+      stopFireworkShow();
+      playSmokeHiss();
+    }
+
+    const irisEl = document.getElementById("iris");
+    const irisHidden = irisEl ? irisEl.hidden : true;
+    if (!irisHidden && prevIrisHidden && scene !== 3 && scene !== 4) {
+      stopFireworkShow();
+      stopFuse();
+      stopMatchFlame();
+      scene = 3;
+      scene3Sub = "iris";
+      sealBroken = false;
+      flapDone = false;
+      pullDone = false;
+      unfoldDone = false;
+      setAmbience("room");
+      playIrisOpen();
+      setTimeout(() => { if (scene === 3 && scene3Sub === "iris") scene3Sub = "seal"; }, 2600);
+    }
+    prevIrisHidden = irisHidden;
+
+    if (nextBtn) {
+      const nh = nextBtn.hidden;
+      if (scene === 3 && !nh && prevNextHidden) scene3Sub = "read";
+      prevNextHidden = nh;
+    }
+
+    if (scene === 3 && scene3Sub === "fall" && blackOp < 0.9 && prevBlackOp >= 0.9 && !enteredCamAfterLetter) {
+      enteredCamAfterLetter = true;
+      scene = 4;
+      shutterFired = false;
+      playCameraSettle();
+      setAmbience("room");
+    }
+
+    const viewEl = document.getElementById("view");
+    const viewOp = viewEl ? parseFloat(viewEl.style.opacity || "0") : 0;
+    if (viewOp > 0.08 && prevViewOp <= 0.08 && !shutterFired) {
+      scene = 4;
+      shutterFired = true;
+      playCameraShutter();
+    }
+    prevViewOp = viewOp;
+
+    const sparkleEl = document.getElementById("sparkle");
+    const sparkleCount = sparkleEl ? sparkleEl.children.length : 0;
+    if (sparkleCount > 0 && prevSparkleCount === 0) {
+      scene = 4;
+      setAmbience("projector");
+      startSparkleChimes();
+    } else if (sparkleCount === 0 && prevSparkleCount > 0) {
+      stopSparkleChimes();
+    }
+    prevSparkleCount = sparkleCount;
+
+    const tipEl = document.getElementById("tip");
+    if (tipEl && tipEl.textContent) {
+      const tt = tipEl.textContent;
+      if (scene === 3) {
+        if (tt.includes("ตราเทียน")) scene3Sub = "seal";
+        else if (tt.includes("ฝาขึ้น")) scene3Sub = "flap";
+        else if (tt.includes("กระดาษขึ้น")) scene3Sub = "pull";
+        else if (tt.includes("คลี่")) scene3Sub = "unfold";
+      } else if (tt.includes("หมุนกล้อง")) {
+        scene = 4;
+      }
+    }
+
+    prevBlackOp = blackOp;
+  }
+
+  requestAnimationFrame(pollDom);
+})();
+
 </script></body></html>
